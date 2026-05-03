@@ -22,6 +22,7 @@
    - title
    - token_yes
    - token_no
+   - condition_id
    - yes_prob
    - best_ask
    - endDate
@@ -57,7 +58,8 @@ from typing import Any, Dict, List, Optional
 from get_markets import (  # type: ignore[import]
     MarketView,
     PolymarketGammaAPIError,
-    list_active_markets,
+    _parse_market_item,
+    fetch_active_markets,
 )
 
 
@@ -261,9 +263,21 @@ def select_markets(
     now = datetime.now(timezone.utc)
 
     try:
-        markets = list_active_markets(limit=limit, ascending=False)
+        # 这里必须先拿到全量活跃市场，再做概率区间过滤。
+        # 如果先排序再按 `limit` 截断，No 方向会被大量 `yes_prob <= 0.01`
+        # 的极端市场占满，导致 `(0.01, 0.05]` 区间候选完全进不来。
+        raw_markets = fetch_active_markets()
     except PolymarketGammaAPIError as exc:  # pragma: no cover - 外部服务错误
         raise RuntimeError(f"调用 Gamma markets API 失败: {exc}") from exc
+
+    markets: List[MarketView] = []
+    for item in raw_markets:
+        if not isinstance(item, dict):
+            continue
+        try:
+            markets.append(_parse_market_item(item))
+        except Exception:
+            continue
 
     results: List[Dict[str, Any]] = []
 
@@ -302,6 +316,7 @@ def select_markets(
             "direction": market_direction,
             "token_yes": m.token_yes,
             "token_no": m.token_no,
+            "condition_id": m.condition_id,
             "yes_prob": float(yes),
             "best_ask": float(m.best_ask) if isinstance(m.best_ask, (int, float)) else None,
             "best_bid": float(m.best_bid) if isinstance(m.best_bid, (int, float)) else None,

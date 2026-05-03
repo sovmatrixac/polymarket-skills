@@ -42,19 +42,19 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
   - **Yes 方向**：`Yes` 概率在 `[0.95, 0.99)`
   - **No 方向**：`No` 概率在 `[0.95, 0.99)`（等价 `Yes` 概率在 `(0.01, 0.05]`）
   并基于 `预期收益/剩余时间` 等维度进行评分排序。
-- **产出**: `candidates.json` 文件，包含按 `score` 降序排列的候选市场列表。
+- **产出**: `candidates.json` 文件，包含按 `score` 降序排列的候选市场列表；每个候选必须包含 `condition_id`，以便后续按市场维度去重。
 
 ### Step 2: 过滤已持仓的重复交易
 
 - **动作**: 调用 deduplicate 脚本，以 candidates.json 为输入，生成 deduped_candidates.json（命令见“脚本使用说明”）。
 - **环境**: 此脚本需要 `FUNDER_ADDRESS` 环境变量。
-- **目标**: 读取当前持仓，过滤掉已持有相同代币（`asset`）或属于相同条件（`condition_id`）的候选交易，避免重复建仓。
+- **目标**: 读取当前持仓和本地 `trade_ledger.jsonl`，过滤掉已持有、已提交、本轮候选内重复的相同代币（`asset` / `token_id`）或相同条件（`condition_id`），避免重复建仓。
 - **产出**: `deduped_candidates.json` 文件，包含去重后的候选列表。
 
 ### Step 3: 生成交易计划
 
-- **动作**: 调用 exec_pipeline 脚本生成 trades_plan.json（命令见“脚本使用说明”），并传入 Step 1 确定的 direction。
-- **目标**: 结合风险控制参数（单笔资金比例、最大交易笔数），为最终候选交易计算具体的投入份数（shares），并生成一份**离线**交易计划；同时在 trade plan 中严格使用对应方向的 token id（No 方向必须使用 No token）。
+- **动作**: 调用 exec_pipeline 脚本，以 `deduped_candidates.json` 为输入生成 trades_plan.json（命令见“脚本使用说明”），并传入 Step 1 确定的 direction。
+- **目标**: 结合风险控制参数（单笔资金比例、最大交易笔数），为最终候选交易计算具体的投入份数（shares），并生成一份**离线**交易计划；同时在 trade plan 中严格使用对应方向的 token id（No 方向必须使用 No token）。exec_pipeline 不得重新从市场 API 筛选候选，只能消费 Step 2 的去重结果，并会在生成计划前再次检查当前持仓和本地 ledger。
 - **产出**: `trades_plan.json` 文件。这份文件**仅为计划**，不代表已执行。
 
 ### Step 4: 人工或二次验证 (Web Search)
@@ -68,9 +68,9 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
 ### Step 5: 执行交易
 
 - **动作**: 对通过二次验证的交易，逐一调用 trade 脚本执行真实下单。
-- **说明**: 从 `trades_plan.json` 中读取每条交易的 `shares`, `price`, `token_id`，并构造对应的命令（命令示例见“脚本使用说明”中的 trade.py 调用）。
+- **说明**: 从 `trades_plan.json` 中读取每条交易的 `shares`, `price`, `token_id`, `condition_id`，并构造对应的命令（命令示例见“脚本使用说明”中的 trade.py 调用）。
 - **约束**:
-  - **安全优先**: trade 脚本在集成到 Openclaw 时，推荐默认以 dry-run 方式运行，只打印将要执行的命令；仅在显式确认后才开启真实下单模式。
+  - **安全优先**: trade 脚本必须在真实下单前重新查询当前持仓并检查本地 `trade_ledger.jsonl`；若已持有或已提交相同 `token_id` / `condition_id`，必须拒绝下单。
   - **笔数限制**: 严格遵守 `trades_plan.json` 中的交易列表，不执行计划外的交易。
 
 ### Step 6: 发送执行总结
@@ -97,7 +97,7 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
   - **调用**: python3 scripts/strategy_select.py --direction yes --output candidates.json  # 或 --direction no
 
 - **scripts/deduplicate.py**
-  - **用途**: 根据现有持仓过滤掉重复的交易机会。
+  - **用途**: 根据现有持仓、本地已提交交易 ledger、本轮候选内部重复情况过滤掉重复的交易机会。
   - **调用**: python3 scripts/deduplicate.py --input candidates.json --output deduped_candidates.json
 
 - **scripts/risk_sizing.py**
@@ -105,12 +105,12 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
   - **调用**: python3 scripts/risk_sizing.py --price <market_price>
 
 - **scripts/exec_pipeline.py**
-  - **用途**: 串联策略筛选、去重和风险计算，生成最终的交易计划 trades_plan.json。
-  - **调用**: python3 scripts/exec_pipeline.py --direction yes  # 或 --direction no
+  - **用途**: 读取 deduped_candidates.json，二次校验持仓与 ledger，并结合风险计算生成最终的交易计划 trades_plan.json。
+  - **调用**: python3 scripts/exec_pipeline.py --direction yes --input deduped_candidates.json --output trades_plan.json  # 或 --direction no
 
 - **scripts/trade.py**
-  - **用途**: 执行单笔交易。
-  - **调用**: python3 scripts/trade.py --shares <数量> --price <价格> --token-id <代币ID>
+  - **用途**: 执行单笔交易；BUY 下单前会强制检查当前持仓和本地 ledger，防止重复建仓。
+  - **调用**: python3 scripts/trade.py --shares <数量> --price <价格> --token-id <代币ID> --condition-id <条件ID>
 
 - **scripts/positions.py**
   - **用途**: 查询并展示当前所有持仓。

@@ -52,7 +52,7 @@ DEFAULT_LIMIT = 100
 # robust to future growth.
 MAX_PAGE_SIZE = 500
 MAX_PAGES = 20
-REQUEST_TIMEOUT = 10  # seconds
+REQUEST_TIMEOUT = 120  # seconds
 
 
 class PolymarketGammaAPIError(RuntimeError):
@@ -74,6 +74,7 @@ class MarketView:
     best_ask: Optional[float]
     token_yes: Optional[str]
     token_no: Optional[str]
+    condition_id: Optional[str]
     end_date: Optional[str]
 
     @property
@@ -302,6 +303,8 @@ def _parse_market_item(item: Dict[str, Any]) -> MarketView:
     )
     token_yes = token_ids[0] if len(token_ids) >= 1 else None
     token_no = token_ids[1] if len(token_ids) >= 2 else None
+    condition_id_raw = item.get("conditionId") or item.get("condition_id")
+    condition_id = str(condition_id_raw) if condition_id_raw is not None else None
 
     end_date_raw = (
         item.get("endDate")
@@ -323,6 +326,7 @@ def _parse_market_item(item: Dict[str, Any]) -> MarketView:
         best_ask=best_ask,
         token_yes=token_yes,
         token_no=token_no,
+        condition_id=condition_id,
         end_date=end_date,
     )
 
@@ -351,7 +355,7 @@ def fetch_active_markets() -> List[Dict[str, Any]]:
             "offset": offset,
         }
         try:
-            resp = requests.get(MARKETS_ENDPOINT, params=params, timeout=REQUEST_TIMEOUT)
+            resp = requests.get(MARKETS_ENDPOINT, params=params, timeout=REQUEST_TIMEOUT, verify=False)
         except requests.RequestException as exc:  # 网络错误
             raise PolymarketGammaAPIError(f"调用 Gamma /markets 失败: {exc}") from exc
 
@@ -564,4 +568,3 @@ if __name__ == "__main__":  # CLI入口
     import sys
 
     raise SystemExit(main())
-

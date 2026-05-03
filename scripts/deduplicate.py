@@ -3,7 +3,7 @@
 
 本脚本通过 ``positions.get_all_positions`` 查询指定地址当前在
 Polymarket 的所有持仓，并根据 `asset` / `condition_id` 字段过滤掉
-候选列表中已持有的同一市场/同一 token，避免重复建仓。
+候选列表中已持有或本轮已经选择过的同一市场/同一 token，避免重复建仓。
 
 候选列表以 JSON 形式传入，支持两种使用方式：
 
@@ -57,7 +57,7 @@ Polymarket 的所有持仓，并根据 `asset` / `condition_id` 字段过滤掉
       "skipped_count": 3,
       "filtered": [ ... ],
       "skipped": [
-        { "item": { ... }, "reasons": ["already_has_token", "already_in_condition"] }
+        { "item": { ... }, "reasons": ["already_held_token", "duplicate_in_batch_condition"] }
       ]
     }
 """
@@ -80,6 +80,7 @@ from positions import (  # type: ignore[import]
     PolymarketAPIError,
     get_all_positions,
 )
+from trade_ledger import collect_reserved_ids  # type: ignore[import]
 
 
 def _parse_args() -> argparse.Namespace:
@@ -138,22 +139,57 @@ def _load_candidates_from_stream(stream: Any) -> List[Dict[str, Any]]:
     raise ValueError("输入 JSON 格式不符合预期，应为列表或包含 items 字段的对象。")
 
 
-def _normalize_hex(value: Any) -> str:
-    """将可能的十六进制字符串标准化为统一小写形式。"""
+def normalize_token_id(value: Any) -> str:
+    """Normalize a CLOB token id without changing its representation.
+
+    Polymarket CLOB token IDs are commonly decimal strings, while condition IDs
+    are hex strings. Do not prepend ``0x`` to token IDs.
+    """
 
     if value is None:
         return ""
     text = str(value).strip()
     if not text:
         return ""
-    if text.startswith("0x") or text.startswith("0X"):
-        return text.lower()
-    return "0x" + text.lower()
+    return text.lower()
+
+
+def normalize_condition_id(value: Any) -> str:
+    """Normalize a condition id to lower-case 0x-prefixed hex text."""
+
+    if value is None:
+        return ""
+    text = str(value).strip().lower()
+    if not text:
+        return ""
+    if text.startswith("0x"):
+        return text
+    return "0x" + text
+
+
+def infer_candidate_token_id(item: Dict[str, Any]) -> str:
+    """Infer the token id that a candidate intends to trade."""
+
+    direction = str(item.get("direction") or "").strip().lower()
+    if direction == "yes":
+        token_fallback = item.get("token_yes")
+    elif direction == "no":
+        token_fallback = item.get("token_no")
+    else:
+        token_fallback = item.get("token_no") or item.get("token_yes")
+
+    return normalize_token_id(
+        item.get("token_id")
+        or token_fallback
+        or item.get("token")
+    )
 
 
 def deduplicate_by_positions(
     funder_address: str,
     candidates: List[Dict[str, Any]],
+    *,
+    ledger_path: str | None = None,
 ) -> Dict[str, Any]:
     """以编程方式对候选列表进行去重。
 
@@ -177,45 +213,52 @@ def deduplicate_by_positions(
     for p in positions:
         if not isinstance(p, dict):
             continue
-        asset = _normalize_hex(p.get("asset"))
+        asset = normalize_token_id(p.get("asset"))
         if asset:
             held_assets.add(asset)
-        cond = _normalize_hex(p.get("condition_id") or p.get("conditionId"))
+        cond = normalize_condition_id(p.get("condition_id") or p.get("conditionId"))
         if cond:
             held_conditions.add(cond)
 
+    ledger_assets, ledger_conditions = collect_reserved_ids(ledger_path)
+
     filtered: List[Dict[str, Any]] = []
     skipped: List[Dict[str, Any]] = []
+    seen_assets = set()
+    seen_conditions = set()
 
     for item in candidates:
-        # 推断候选 token_id
-        direction = str(item.get("direction") or "").strip().lower()
-        if direction == "yes":
-            token_fallback = item.get("token_yes")
-        elif direction == "no":
-            token_fallback = item.get("token_no")
-        else:
-            token_fallback = item.get("token_no") or item.get("token_yes")
-
-        token_id = _normalize_hex(
-            item.get("token_id")
-            or token_fallback
-            or item.get("token")
-        )
-        condition_id = _normalize_hex(item.get("condition_id"))
+        token_id = infer_candidate_token_id(item)
+        condition_id = normalize_condition_id(item.get("condition_id"))
 
         reasons: List[str] = []
 
         if token_id and token_id in held_assets:
-            reasons.append("already_has_token")
+            reasons.append("already_held_token")
 
         if condition_id and condition_id in held_conditions:
-            reasons.append("already_in_condition")
+            reasons.append("already_held_condition")
+
+        if token_id and token_id in ledger_assets:
+            reasons.append("already_submitted_token")
+
+        if condition_id and condition_id in ledger_conditions:
+            reasons.append("already_submitted_condition")
+
+        if token_id and token_id in seen_assets:
+            reasons.append("duplicate_in_batch_token")
+
+        if condition_id and condition_id in seen_conditions:
+            reasons.append("duplicate_in_batch_condition")
 
         if reasons:
             skipped.append({"item": item, "reasons": reasons})
         else:
             filtered.append(item)
+            if token_id:
+                seen_assets.add(token_id)
+            if condition_id:
+                seen_conditions.add(condition_id)
 
     return {
         "funder": funder_address,
@@ -258,6 +301,7 @@ def _main() -> int:
         # 输出到指定文件，只写filtered列表
         with open(args.output, "w", encoding="utf-8") as f:
             json.dump(result["filtered"], f, ensure_ascii=False, indent=2)
+            f.write("\n")
     else:
         # 输出到stdout，输出完整结果
         print(json.dumps(result, ensure_ascii=False, indent=2))

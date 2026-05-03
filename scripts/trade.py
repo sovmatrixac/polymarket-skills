@@ -6,6 +6,7 @@
 #   --shares   整数，必填，表示下单份数（shares）。
 #   --price    浮点数，必填，表示每份价格。
 #   --token-id 字符串，必填，要交易的 token_id。
+#   --condition-id 字符串，推荐传入，用于下单前拦截同市场重复建仓。
 #
 # 运行前置条件：
 #   - 已安装依赖库：python-dotenv、py_clob_client、py_builder_signing_sdk 等。
@@ -18,11 +19,13 @@
 import argparse
 import os
 import sys
+from typing import Any, Callable, Dict, List
+
 from dotenv import load_dotenv
-from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import OrderArgs
-from py_clob_client.order_builder.constants import BUY, SELL
-from py_builder_signing_sdk.config import BuilderConfig, BuilderApiKeyCreds
+
+from deduplicate import normalize_condition_id, normalize_token_id  # type: ignore[import]
+from positions import get_all_positions  # type: ignore[import]
+from trade_ledger import append_ledger_record, collect_reserved_ids  # type: ignore[import]
 
 # 优先加载脚本所在目录上级（技能根目录）的.env文件，自动覆盖现有环境变量
 dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
@@ -54,6 +57,13 @@ def parse_args() -> argparse.Namespace:
         help="要交易的 token_id（字符串，必填，不能为空）",
     )
     parser.add_argument(
+        "--condition-id",
+        dest="condition_id",
+        type=str,
+        default="",
+        help="该 token 所属 condition_id，用于下单前重复持仓校验。",
+    )
+    parser.add_argument(
         "--side",
         type=str,
         default="BUY",
@@ -78,7 +88,55 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def main() -> None:
+def preflight_duplicate_check(
+    *,
+    funder_address: str,
+    token_id: str,
+    condition_id: str = "",
+    ledger_path: str | None = None,
+    positions_loader: Callable[[str], List[Dict[str, Any]]] = get_all_positions,
+) -> List[str]:
+    """Return duplicate reasons that should block a BUY order."""
+
+    token_norm = normalize_token_id(token_id)
+    condition_norm = normalize_condition_id(condition_id)
+    reasons: List[str] = []
+
+    positions = positions_loader(funder_address)
+    for pos in positions:
+        if not isinstance(pos, dict):
+            continue
+        held_token = normalize_token_id(pos.get("asset"))
+        held_condition = normalize_condition_id(
+            pos.get("condition_id") or pos.get("conditionId")
+        )
+        if token_norm and token_norm == held_token:
+            reasons.append("already_held_token")
+        if condition_norm and condition_norm == held_condition:
+            reasons.append("already_held_condition")
+
+    ledger_tokens, ledger_conditions = collect_reserved_ids(ledger_path)
+    if token_norm and token_norm in ledger_tokens:
+        reasons.append("already_submitted_token")
+    if condition_norm and condition_norm in ledger_conditions:
+        reasons.append("already_submitted_condition")
+
+    return sorted(set(reasons))
+
+
+def _order_submission_succeeded(order_response: Any) -> bool:
+    """Return whether the CLOB response should reserve the trade locally."""
+
+    if isinstance(order_response, dict):
+        if order_response.get("success") is False:
+            return False
+        status = str(order_response.get("status") or "").lower()
+        if status in {"rejected", "failed", "error"}:
+            return False
+    return True
+
+
+def main() -> int:
     args = parse_args()
 
     # --- 1. 配置 ---
@@ -92,6 +150,25 @@ def main() -> None:
 
     if not private_key or not funder_address:
         raise ValueError("请在 .env 文件中配置 PRIVATE_KEY 和 FUNDER_ADDRESS")
+
+    if args.side == "BUY":
+        reasons = preflight_duplicate_check(
+            funder_address=funder_address,
+            token_id=args.token_id,
+            condition_id=args.condition_id,
+        )
+        if reasons:
+            print(
+                "拒绝下单：检测到重复持仓或已提交交易，原因: "
+                + ", ".join(reasons),
+                file=sys.stderr,
+            )
+            return 1
+
+    from py_clob_client.client import ClobClient
+    from py_clob_client.clob_types import OrderArgs
+    from py_clob_client.order_builder.constants import BUY, SELL
+    from py_builder_signing_sdk.config import BuilderConfig, BuilderApiKeyCreds
 
     # --- 2. 用户 L1 -> L2 凭证派生 ---
     temp_client = ClobClient(host, key=private_key, chain_id=chain_id)
@@ -130,10 +207,23 @@ def main() -> None:
             )
         )
         print(f"{args.side}单提交成功: {order_response}")
+        if args.side == "BUY" and _order_submission_succeeded(order_response):
+            append_ledger_record(
+                {
+                    "status": "submitted",
+                    "token_id": args.token_id,
+                    "condition_id": args.condition_id,
+                    "side": args.side,
+                    "price": args.price,
+                    "shares": args.shares,
+                    "response": order_response,
+                }
+            )
+        return 0
     except Exception as e:
-        print(f"{args.side}单提交失败: {e}")
+        print(f"{args.side}单提交失败: {e}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
-
+    raise SystemExit(main())

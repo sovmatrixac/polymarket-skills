@@ -132,8 +132,8 @@ def compute_sizing(price: float, risk_fraction: float = 0.05) -> Dict[str, Any]:
     balance_usdc = _parse_usdc_balance(data.get("balance"))
     funder = data.get("funder")
 
-    # 固定单笔交易最多10美元，不按余额比例计算
-    max_per_trade = Decimal("10.0")
+    # 固定单笔交易最多8美元，不按余额比例计算
+    max_per_trade = Decimal("8.0")
     # 确保账户余额足够支付该笔交易
     if max_per_trade > balance_usdc:
         max_per_trade = balance_usdc
