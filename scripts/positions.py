@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List
 
@@ -50,6 +51,7 @@ from dotenv import load_dotenv
 
 DATA_API_BASE_URL = "https://data-api.polymarket.com"
 POSITIONS_ENDPOINT = f"{DATA_API_BASE_URL}/positions"
+REQUEST_RETRIES = 4
 
 
 class InvalidAddressError(ValueError):
@@ -256,10 +258,25 @@ def get_all_positions(user_address: str) -> List[Dict[str, Any]]:
         "sortDirection": "DESC",
     }
 
-    try:
-        resp = requests.get(POSITIONS_ENDPOINT, params=params, timeout=10)
-    except requests.RequestException as exc:  # 网络错误
-        raise PolymarketAPIError(f"调用 Polymarket Data API 失败: {exc}") from exc
+    timeout = float(os.getenv("POLYMARKET_DATA_API_TIMEOUT", "30"))
+
+    last_exc: requests.RequestException | None = None
+    for attempt in range(REQUEST_RETRIES):
+        try:
+            resp = requests.get(
+                POSITIONS_ENDPOINT,
+                params=params,
+                timeout=timeout,
+                verify=False,
+                headers={"Accept-Encoding": "identity"},
+            )
+            break
+        except requests.RequestException as exc:  # 网络错误
+            last_exc = exc
+            if attempt < REQUEST_RETRIES - 1:
+                time.sleep(1.5 * (attempt + 1))
+    else:
+        raise PolymarketAPIError(f"调用 Polymarket Data API 失败: {last_exc}") from last_exc
 
     if resp.status_code != 200:
         raise PolymarketAPIError(
@@ -353,4 +370,3 @@ if __name__ == "__main__":  # 简单 CLI 示例
         sys.exit(1)
 
     print(_format_positions_for_cli(positions))
-

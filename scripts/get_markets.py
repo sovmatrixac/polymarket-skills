@@ -35,6 +35,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -43,6 +45,7 @@ import requests
 
 GAMMA_API_BASE_URL = "https://gamma-api.polymarket.com"
 MARKETS_ENDPOINT = f"{GAMMA_API_BASE_URL}/markets"
+MARKETS_KEYSET_ENDPOINT = f"{GAMMA_API_BASE_URL}/markets/keyset"
 
 # Default number of rows to display in the CLI
 DEFAULT_LIMIT = 100
@@ -50,9 +53,10 @@ DEFAULT_LIMIT = 100
 # Pagination settings for the Gamma markets endpoint. In practice the
 # number of active markets is modest, but we keep this configurable and
 # robust to future growth.
-MAX_PAGE_SIZE = 500
-MAX_PAGES = 20
-REQUEST_TIMEOUT = 120  # seconds
+MAX_PAGE_SIZE = 100
+MAX_PAGES = 100
+REQUEST_TIMEOUT = float(os.getenv("GAMMA_REQUEST_TIMEOUT", "120"))  # seconds
+REQUEST_RETRIES = int(os.getenv("GAMMA_REQUEST_RETRIES", "4"))
 
 
 class PolymarketGammaAPIError(RuntimeError):
@@ -331,13 +335,13 @@ def _parse_market_item(item: Dict[str, Any]) -> MarketView:
     )
 
 
-def fetch_active_markets() -> List[Dict[str, Any]]:
-    """Fetch all active, non-closed markets from Gamma ``/markets``.
+def fetch_active_markets(limit: int | None = None) -> List[Dict[str, Any]]:
+    """Fetch all active, non-closed markets from Gamma.
 
-    The function performs lightweight pagination using ``limit`` and
-    ``offset`` parameters, and deduplicates markets by their ``id``
-    field where available. This keeps HTTP usage modest while still
-    being robust if the number of markets grows over time.
+    The function uses Gamma's keyset pagination endpoint and deduplicates
+    markets by their ``id`` field where available. Offset pagination is
+    capped by Gamma for deeper pages, while keyset pagination is the
+    supported path for large active market pools.
 
     Any HTTP or decoding issues are raised as
     :class:`PolymarketGammaAPIError`.
@@ -346,18 +350,40 @@ def fetch_active_markets() -> List[Dict[str, Any]]:
     all_markets: List[Dict[str, Any]] = []
     seen_ids: set[Any] = set()
 
-    offset = 0
+    max_items = int(limit) if limit and limit > 0 else None
+    after_cursor: str | None = None
     for _ in range(MAX_PAGES):
+        page_size = MAX_PAGE_SIZE
+        if max_items is not None:
+            remaining = max_items - len(all_markets)
+            if remaining <= 0:
+                break
+            page_size = min(page_size, remaining)
+
         params = {
             "active": "true",
             "closed": "false",
-            "limit": MAX_PAGE_SIZE,
-            "offset": offset,
+            "limit": page_size,
         }
-        try:
-            resp = requests.get(MARKETS_ENDPOINT, params=params, timeout=REQUEST_TIMEOUT, verify=False)
-        except requests.RequestException as exc:  # 网络错误
-            raise PolymarketGammaAPIError(f"调用 Gamma /markets 失败: {exc}") from exc
+        if after_cursor:
+            params["after_cursor"] = after_cursor
+        last_exc: requests.RequestException | None = None
+        for attempt in range(REQUEST_RETRIES):
+            try:
+                resp = requests.get(
+                    MARKETS_KEYSET_ENDPOINT,
+                    params=params,
+                    timeout=REQUEST_TIMEOUT,
+                    verify=False,
+                    headers={"Accept-Encoding": "identity"},
+                )
+                break
+            except requests.RequestException as exc:  # 网络错误
+                last_exc = exc
+                if attempt < REQUEST_RETRIES - 1:
+                    time.sleep(1.5 * (attempt + 1))
+        else:
+            raise PolymarketGammaAPIError(f"调用 Gamma /markets 失败: {last_exc}") from last_exc
 
         if resp.status_code != 200:
             raise PolymarketGammaAPIError(
@@ -369,14 +395,24 @@ def fetch_active_markets() -> List[Dict[str, Any]]:
         except ValueError as exc:
             raise PolymarketGammaAPIError("Gamma /markets 返回内容不是合法 JSON") from exc
 
-        if not isinstance(data, list):
-            raise PolymarketGammaAPIError("Gamma /markets 返回结构异常，预期为列表")
+        if not isinstance(data, dict):
+            raise PolymarketGammaAPIError("Gamma /markets/keyset 返回结构异常，预期为对象")
 
-        if not data:
+        page_markets = data.get("markets")
+        if not isinstance(page_markets, list):
+            raise PolymarketGammaAPIError("Gamma /markets/keyset 返回结构异常，缺少 markets 列表")
+
+        if max_items is not None:
+            remaining = max_items - len(all_markets)
+            if remaining <= 0:
+                break
+            page_markets = page_markets[:remaining]
+
+        if not page_markets:
             break
 
         new_items = 0
-        for item in data:
+        for item in page_markets:
             if not isinstance(item, dict):
                 continue
             market_id = item.get("id")
@@ -387,12 +423,17 @@ def fetch_active_markets() -> List[Dict[str, Any]]:
                 seen_ids.add(market_id)
             new_items += 1
 
-        # If we didn't see any new items, or this page is smaller than
-        # our requested page size, we assume we've reached the end.
-        if new_items == 0 or len(data) < MAX_PAGE_SIZE:
+        # If we didn't see any new items, assume the API is returning an
+        # overlapping page and stop to avoid looping forever. Do not stop just
+        # because len(data) < requested page_size: Gamma may cap page sizes
+        # below what we request.
+        if new_items == 0:
             break
 
-        offset += MAX_PAGE_SIZE
+        next_cursor = data.get("next_cursor")
+        if not next_cursor or next_cursor == after_cursor:
+            break
+        after_cursor = str(next_cursor)
 
     return all_markets
 
@@ -416,7 +457,7 @@ def list_active_markets(limit: int = DEFAULT_LIMIT, ascending: bool = False) -> 
         processing.
     """
 
-    raw_markets = fetch_active_markets()
+    raw_markets = fetch_active_markets(limit=limit)
 
     views: List[MarketView] = []
     for item in raw_markets:

@@ -37,6 +37,9 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Dict
 
 
+TARGET_NOTIONAL_USDC = Decimal("10.0")
+
+
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -132,11 +135,9 @@ def compute_sizing(price: float, risk_fraction: float = 0.05) -> Dict[str, Any]:
     balance_usdc = _parse_usdc_balance(data.get("balance"))
     funder = data.get("funder")
 
-    # 固定单笔交易最多8美元，不按余额比例计算
-    max_per_trade = Decimal("8.0")
-    # 确保账户余额足够支付该笔交易
-    if max_per_trade > balance_usdc:
-        max_per_trade = balance_usdc
+    # 目标单笔投入 10 USDC，同时保留余额与 risk_fraction 风控上限。
+    risk_cap = balance_usdc * Decimal(str(risk_fraction))
+    max_per_trade = min(TARGET_NOTIONAL_USDC, balance_usdc, risk_cap)
 
     # 计算可买入份数，使用 floor，若不足5份则返回0（平台要求最低5份）
     price_dec = Decimal(str(price))

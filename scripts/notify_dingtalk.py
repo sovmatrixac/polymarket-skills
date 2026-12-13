@@ -217,6 +217,12 @@ def _send_dingtalk_message(webhook_url: str, content: str) -> None:
         raise RuntimeError(
             f"调用钉钉 Webhook 失败（退出码 {proc.returncode}）: {proc.stderr.strip()}"
         )
+    try:
+        response = json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError("钉钉返回的响应不是有效 JSON") from exc
+    if response.get("errcode") != 0:
+        raise RuntimeError(f"钉钉拒绝消息，错误码: {response.get('errcode')}")
 
 
 def _main() -> int:

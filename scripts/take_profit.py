@@ -9,22 +9,21 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import requests
 from dotenv import load_dotenv
-from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import OrderArgs
-from py_clob_client.order_builder.constants import SELL
-from py_builder_signing_sdk.config import BuilderConfig, BuilderApiKeyCreds
+from py_clob_client_v2 import ClobClient, OrderArgs
+from py_clob_client_v2.order_builder.constants import SELL
 
 from positions import get_all_positions
 
-# 优先加载脚本所在目录上级（技能根目录）的.env文件，自动覆盖现有环境变量
+# 加载技能根目录 .env 作为 fallback；外部已加载的环境变量优先。
 dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-load_dotenv(dotenv_path=dotenv_path, override=True)
+load_dotenv(dotenv_path=dotenv_path, override=False)
 import subprocess
 
 def send_dingtalk_notification(content: str) -> None:
@@ -52,17 +51,39 @@ MARKETS_ENDPOINT = f"{GAMMA_API_BASE_URL}/markets"
 TAKE_PROFIT_THRESHOLD = 0.6  # 达到理论最大收益的60%时止盈
 
 
+class _RequestHardTimeout(Exception):
+    pass
+
+
+def _raise_request_hard_timeout(signum: int, frame: Any) -> None:
+    raise _RequestHardTimeout("市场详情请求硬超时")
+
+
 def _get_market_details(condition_id: str) -> Dict[str, Any] | None:
     """根据condition_id获取市场详情，包括最新价格、到期时间"""
+    previous_handler = None
     try:
-        params = {"condition_id": condition_id, "active": "true"}
-        resp = requests.get(MARKETS_ENDPOINT, params=params, timeout=10)
+        params = {"condition_ids": condition_id, "active": "true"}
+        timeout = float(os.getenv("TAKE_PROFIT_MARKET_TIMEOUT", "10"))
+        hard_timeout = float(os.getenv("TAKE_PROFIT_MARKET_HARD_TIMEOUT", str(timeout + 2)))
+        previous_handler = signal.getsignal(signal.SIGALRM)
+        signal.signal(signal.SIGALRM, _raise_request_hard_timeout)
+        signal.setitimer(signal.ITIMER_REAL, hard_timeout)
+        resp = requests.get(MARKETS_ENDPOINT, params=params, timeout=(timeout, timeout))
         resp.raise_for_status()
         data = resp.json()
-        if data and isinstance(data, list) and len(data) > 0:
-            return data[0]
+        if isinstance(data, list):
+            for market in data:
+                if str(market.get("conditionId", "")).lower() == str(condition_id).lower():
+                    return market
+    except _RequestHardTimeout as e:
+        print(f"获取市场详情失败: {e}")
     except Exception as e:
         print(f"获取市场详情失败: {e}")
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if previous_handler is not None:
+            signal.signal(signal.SIGALRM, previous_handler)
     return None
 
 
@@ -127,14 +148,7 @@ def _execute_sell(position: Dict[str, Any], market: Dict[str, Any], profit_info:
         
         # 初始化客户端
         temp_client = ClobClient(host, key=private_key, chain_id=chain_id)
-        user_api_creds = temp_client.create_or_derive_api_creds()
-        
-        builder_creds = BuilderApiKeyCreds(
-            key=os.getenv("POLY_BUILDER_API_KEY"),
-            secret=os.getenv("POLY_BUILDER_SECRET"),
-            passphrase=os.getenv("POLY_BUILDER_PASSPHRASE"),
-        )
-        builder_config = BuilderConfig(local_builder_creds=builder_creds)
+        user_api_creds = temp_client.create_or_derive_api_key()
         
         client = ClobClient(
             host,
@@ -143,17 +157,21 @@ def _execute_sell(position: Dict[str, Any], market: Dict[str, Any], profit_info:
             creds=user_api_creds,
             signature_type=1,
             funder=funder_address,
-            builder_config=builder_config,
         )
         
         # 获取要卖出的token_id
         outcome = position["outcome"]
         token_ids = market.get("clobTokenIds") or market.get("clob_token_ids")
+        if isinstance(token_ids, str):
+            token_ids = json.loads(token_ids)
         if not token_ids or not isinstance(token_ids, list) or len(token_ids) < 2:
             print("无法获取token_id，无法卖出")
             return False
         
         token_id = token_ids[0] if outcome.lower() == "yes" else token_ids[1]
+        if str(token_id) != str(position.get("asset", "")):
+            print("市场代币与持仓不匹配，拒绝卖出")
+            return False
         quantity = position["quantity"]
         price = profit_info["current_price"]
         
@@ -192,9 +210,10 @@ def run_take_profit(dry_run: bool = False) -> List[Dict[str, Any]]:
     
     # 筛选可止盈标的
     profit_candidates: List[Dict[str, Any]] = []
-    for pos in positions:
+    for idx, pos in enumerate(positions, 1):
         if pos["quantity"] <= 0 or pos["redeemable"]:
             continue  # 空仓或者已经可以领取的跳过
+        print(f"检查止盈持仓 {idx}/{len(positions)}: {pos['market_question'][:60]}")
         
         market = _get_market_details(pos["condition_id"])
         if not market:

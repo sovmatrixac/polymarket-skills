@@ -42,6 +42,7 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
   - **Yes 方向**：`Yes` 概率在 `[0.95, 0.99)`
   - **No 方向**：`No` 概率在 `[0.95, 0.99)`（等价 `Yes` 概率在 `(0.01, 0.05]`）
   并基于 `预期收益/剩余时间` 等维度进行评分排序。
+- **市场池要求**: `strategy_select.py` 必须从 Gamma `/markets` 分页拉取完整活跃市场池后再筛选，不得只处理第一页或排序后的局部样本。默认 `--limit 5000` 用于覆盖足够大的活跃市场池；如果候选数异常偏少，应优先检查 Gamma 分页、`limit`、`offset`、`outcomePrices`/`clobTokenIds` 解析，而不是先归因于去重。
 - **产出**: `candidates.json` 文件，包含按 `score` 降序排列的候选市场列表；每个候选必须包含 `condition_id`，以便后续按市场维度去重。
 
 ### Step 2: 过滤已持仓的重复交易
@@ -95,6 +96,7 @@ Agent 必须严格按照以下步骤顺序执行，不得跳过或颠倒。
 - **scripts/strategy_select.py**
   - **用途**: 对活跃市场进行筛选、评分和排序，选出符合高胜率策略的候选市场。
   - **调用**: python3 scripts/strategy_select.py --direction yes --output candidates.json  # 或 --direction no
+  - **说明**: 默认会用 `--limit 5000` 分页获取 Gamma 活跃市场池，再按概率区间筛选；`--top-n` 只限制输出候选数量，不应被误解为市场池大小。
 
 - **scripts/deduplicate.py**
   - **用途**: 根据现有持仓、本地已提交交易 ledger、本轮候选内部重复情况过滤掉重复的交易机会。

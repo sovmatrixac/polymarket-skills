@@ -44,14 +44,15 @@ import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
+import httpx
 from dotenv import load_dotenv
-from py_clob_client.client import ClobClient
-from py_builder_signing_sdk.config import BuilderApiKeyCreds, BuilderConfig
+from py_clob_client_v2 import ClobClient
+from py_clob_client_v2.http_helpers import helpers as clob_http_helpers
 
-# BalanceAllowanceParams / AssetType 在较新版本的 py_clob_client 中提供。
+# BalanceAllowanceParams / AssetType 在 py_clob_client_v2 中提供。
 # 为了兼容旧版本，这里使用 try/except 在运行时优雅降级为 dict 调用。
 try:  # pragma: no cover - 导入是否存在取决于安装的版本
-    from py_clob_client.clob_types import BalanceAllowanceParams, AssetType  # type: ignore[attr-defined]
+    from py_clob_client_v2.clob_types import BalanceAllowanceParams, AssetType  # type: ignore[attr-defined]
 except Exception:  # noqa: BLE001 - 兼容 ImportError / AttributeError 等
     BalanceAllowanceParams = None  # type: ignore[assignment]
     AssetType = None  # type: ignore[assignment]
@@ -60,6 +61,14 @@ except Exception:  # noqa: BLE001 - 兼容 ImportError / AttributeError 等
 # 默认 CLOB Host 与链 ID，可通过环境变量覆盖。
 DEFAULT_HOST = "https://clob.polymarket.com"
 DEFAULT_CHAIN_ID = 137  # Polygon Mainnet
+DEFAULT_CLOB_HTTP_TIMEOUT = 30.0
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass
@@ -133,36 +142,38 @@ def _load_client_config() -> ClientConfig:
 
 
 def _init_clob_client(cfg: ClientConfig) -> ClobClient:
-    """按照 Builder 模式初始化 CLOB 客户端并返回。
+    """按照已迁移的 py_clob_client_v2 路径初始化 CLOB 客户端并返回。
 
     步骤：
     1. 使用 EOA 私钥与链 ID 创建临时客户端，派生/获取用户 L2 API 凭证；
-    2. 基于 Builder API Key/Secret/Passphrase 构造 :class:`BuilderConfig`；
-    3. 携带 L2 凭证 + BuilderConfig 初始化最终的 :class:`ClobClient`，
+    2. 携带 L2 凭证初始化最终的 :class:`ClobClient`，
        设置 ``signature_type=1``（Email/Magic / Proxy 钱包）与 ``funder`` 地址。
     """
 
     # 1. 用户 L1 -> L2 凭证派生
-    temp_client = ClobClient(cfg.host, key=cfg.private_key, chain_id=cfg.chain_id)
-    user_api_creds = temp_client.create_or_derive_api_creds()
-
-    # 2. Builder API 凭证配置
-    builder_creds = BuilderApiKeyCreds(
-        key=cfg.builder_api_key,
-        secret=cfg.builder_secret,
-        passphrase=cfg.builder_passphrase,
+    timeout = float(os.getenv("POLY_CLOB_HTTP_TIMEOUT", DEFAULT_CLOB_HTTP_TIMEOUT))
+    clob_http_helpers._http_client = httpx.Client(
+        http2=_env_flag("POLY_CLOB_HTTP2", default=False),
+        timeout=timeout,
     )
-    builder_config = BuilderConfig(local_builder_creds=builder_creds)
 
-    # 3. 最终带 Builder 的 CLOB 客户端
+    temp_client = ClobClient(
+        cfg.host,
+        chain_id=cfg.chain_id,
+        key=cfg.private_key,
+        retry_on_error=True,
+    )
+    user_api_creds = temp_client.create_or_derive_api_key()
+
+    # 2. 最终 CLOB 客户端；与 trade.py 保持同一 v2 SDK 路径。
     client = ClobClient(
         cfg.host,
-        key=cfg.private_key,
         chain_id=cfg.chain_id,
+        key=cfg.private_key,
         creds=user_api_creds,
         signature_type=1,  # 邮箱登录 / Magic Link 用户通常为 1
         funder=cfg.funder_address,
-        builder_config=builder_config,
+        retry_on_error=True,
     )
 
     return client
@@ -273,4 +284,3 @@ def main() -> int:
 
 if __name__ == "__main__":  # CLI 入口
     raise SystemExit(main())
-

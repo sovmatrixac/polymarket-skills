@@ -73,8 +73,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--limit",
         type=int,
-        default=500,
-        help="从 Gamma API 获取的市场数量上限（默认 500，用于 list_active_markets）。",
+        default=5000,
+        help="从 Gamma API 获取的市场数量上限（默认 5000，尽量覆盖活跃市场池）。",
     )
     parser.add_argument(
         "--min-high-yes",
@@ -233,7 +233,7 @@ def _compute_score(market: MarketView, now: datetime) -> Optional[float]:
 
 def select_markets(
     *,
-    limit: int = 500,
+    limit: int = 5000,
     min_high_yes: float = 0.95,
     max_high_yes: float = 0.99,
     max_low_yes: float = 0.05,
@@ -248,7 +248,7 @@ def select_markets(
     """
 
     if limit <= 0:
-        limit = 500
+        limit = 5000
     if top_n <= 0:
         top_n = 50
 
@@ -266,7 +266,7 @@ def select_markets(
         # 这里必须先拿到全量活跃市场，再做概率区间过滤。
         # 如果先排序再按 `limit` 截断，No 方向会被大量 `yes_prob <= 0.01`
         # 的极端市场占满，导致 `(0.01, 0.05]` 区间候选完全进不来。
-        raw_markets = fetch_active_markets()
+        raw_markets = fetch_active_markets(limit=limit)
     except PolymarketGammaAPIError as exc:  # pragma: no cover - 外部服务错误
         raise RuntimeError(f"调用 Gamma markets API 失败: {exc}") from exc
 

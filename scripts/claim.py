@@ -501,7 +501,7 @@ def claim_all_winnings(
         gasless_success, gasless_failed = _claim_via_gasless_builder(
             private_key, grouped
         )
-    except RuntimeError as exc:
+    except Exception as exc:
         gasless_error = str(exc)
         print(f"Gasless/builder 路径不可用，原因: {gasless_error}")
 
@@ -526,7 +526,7 @@ def claim_all_winnings(
             )
             all_success.extend(onchain_success)
             all_failed.extend(onchain_failed)
-        except RuntimeError as exc:
+        except Exception as exc:
             # 链上回退整体失败，记录一条汇总错误。
             all_failed.append(
                 {
@@ -618,4 +618,3 @@ if __name__ == "__main__":  # 简单 CLI 示例
     )
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
-

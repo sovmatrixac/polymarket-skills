@@ -27,9 +27,9 @@ from deduplicate import normalize_condition_id, normalize_token_id  # type: igno
 from positions import get_all_positions  # type: ignore[import]
 from trade_ledger import append_ledger_record, collect_reserved_ids  # type: ignore[import]
 
-# 优先加载脚本所在目录上级（技能根目录）的.env文件，自动覆盖现有环境变量
+# 加载技能根目录 .env 作为 fallback；外部已加载的环境变量优先。
 dotenv_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env")
-load_dotenv(dotenv_path=dotenv_path, override=True)
+load_dotenv(dotenv_path=dotenv_path, override=False)
 
 
 def parse_args() -> argparse.Namespace:
@@ -136,6 +136,13 @@ def _order_submission_succeeded(order_response: Any) -> bool:
     return True
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def main() -> int:
     args = parse_args()
 
@@ -165,24 +172,27 @@ def main() -> int:
             )
             return 1
 
-    from py_clob_client.client import ClobClient
-    from py_clob_client.clob_types import OrderArgs
-    from py_clob_client.order_builder.constants import BUY, SELL
-    from py_builder_signing_sdk.config import BuilderConfig, BuilderApiKeyCreds
+    import httpx
+    from py_clob_client_v2 import ClobClient, OrderArgs
+    from py_clob_client_v2.http_helpers import helpers as clob_http_helpers
+    from py_clob_client_v2.order_builder.constants import BUY, SELL
+
+    timeout = float(os.getenv("POLY_CLOB_HTTP_TIMEOUT", "30"))
+    clob_http_helpers._http_client = httpx.Client(
+        http2=_env_flag("POLY_CLOB_HTTP2", default=False),
+        timeout=timeout,
+    )
 
     # --- 2. 用户 L1 -> L2 凭证派生 ---
-    temp_client = ClobClient(host, key=private_key, chain_id=chain_id)
-    user_api_creds = temp_client.create_or_derive_api_creds()
-
-    # --- 3. 配置 Builder 凭证 ---
-    builder_creds = BuilderApiKeyCreds(
-        key=os.getenv("POLY_BUILDER_API_KEY"),
-        secret=os.getenv("POLY_BUILDER_SECRET"),
-        passphrase=os.getenv("POLY_BUILDER_PASSPHRASE"),
+    temp_client = ClobClient(
+        host,
+        key=private_key,
+        chain_id=chain_id,
+        retry_on_error=True,
     )
-    builder_config = BuilderConfig(local_builder_creds=builder_creds)
+    user_api_creds = temp_client.create_or_derive_api_key()
 
-    # --- 4. 初始化最终交易客户端 ---
+    # --- 3. 初始化最终交易客户端 ---
     client = ClobClient(
         host,
         key=private_key,
@@ -190,12 +200,12 @@ def main() -> int:
         creds=user_api_creds,
         signature_type=1,  # **关键：邮箱登录用户使用 signature_type = 1**
         funder=funder_address,  # **关键：你的 Polymarket 代理钱包地址**
-        builder_config=builder_config,  # **关键：传入 Builder 配置**
+        retry_on_error=True,
     )
 
-    print("ClobClient 初始化成功 (Builder 模式)！")
+    print("ClobClient V2 初始化成功！")
 
-    # --- 5. 下单 ---
+    # --- 4. 下单 ---
     try:
         side = BUY if args.side == "BUY" else SELL
         order_response = client.create_and_post_order(
